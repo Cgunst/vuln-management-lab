@@ -1,0 +1,340 @@
+#!/bin/sh
+# vuln_scan.sh — periodic homelab/fleet vulnerability scan.
+# Reproducible end-to-end: container-image scans (Trivy, digest-pinned from an
+# inventory JSON), guest OS package scans (dpkg status collected read-only over
+# SSH from hypervisor nodes, scanned as rootfs stubs), CISA KEV + FIRST EPSS
+# enrichment, applicability filtering, and a summary JSON.
+#
+# Runs FROM one central scan host with SSH access to the hypervisor nodes.
+# Read-only everywhere else. No sudo on guests. See config.example.env.
+#
+# Usage:
+#   vuln_scan.sh [--dry-run] [--scope images|guests|all] [--out DIR]
+# Outputs (default ~/scan-data/YYYY-MM-DD/ — keep this OUTSIDE any repo):
+#   raw/p3-img-<n>.json        per-image Trivy JSON
+#   raw/p3-dpkg-<guest>.txt    collected dpkg status per guest
+#   raw/p3-osrel-<guest>.txt   collected os-release per guest
+#   raw/p3-sshd-<guest>.txt    sshd applicability probes (musl links / UsePAM)
+#   raw/p3-mixed-release.txt   guests flagged MIXED-RELEASE (skipped, no counts)
+#   raw/kev.json               CISA KEV catalog
+#   node-kernels.tsv           running kernel per hypervisor node (uname -r)
+#   summary.json               counts, KEV/EPSS-enriched top findings,
+#                              host-kernel exposure + not-applicable sections
+set -eu
+
+# --- configuration ----------------------------------------------------------
+# Values come from config.env (copy config.example.env); env vars win.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+CONFIG="${CONFIG:-$SCRIPT_DIR/config.env}"
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+
+INVENTORY="${INVENTORY:-$HOME/scan/inventory.json}"
+BIN="${BIN:-$HOME/.local/bin}"
+DATE=$(date +%F)
+OUT=""
+SCOPE="${SCOPE:-all}"
+DRY=0
+# A CVE that only affects sshd linked against musl WITHOUT PAM (practically:
+# Alpine-style images). Add similar CVE ids as needed; probes decide per host.
+export SSHOLE_CVE="${SSHOLE_CVE:-CVE-2026-123158}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --scope)   SCOPE="$2"; shift 2 ;;
+    --out)     OUT="$2"; shift 2 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$OUT" ] || OUT="${SCAN_DATA_DIR:-$HOME/scan-data}/$DATE"
+RAW="$OUT/raw"
+mkdir -p "$RAW" "$BIN"
+export PATH="$BIN:$PATH"
+export TRIVY_CACHE_DIR="${TRIVY_CACHE_DIR:-$HOME/.cache/trivy}"
+
+SSH="${SCAN_SSH_OPTS:-ssh -n -o BatchMode=yes -o ConnectTimeout=5}"
+
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# --- inventory schema -------------------------------------------------------
+# inventory.json must contain:
+#   docker_containers: [{ image, tag, image_digest?, host_guest?, container? }]
+#   guests:            [{ node, vmid, id, node_ip, ips:[{ip}], type: "LXC"|"VM", os }]
+# Example guest addresses in docs use the generic 10.10.0.0/16 example space.
+
+# ---------- 1. tool install -------------------------------------------------
+if ! command -v trivy >/dev/null 2>&1; then
+  log "installing trivy into $BIN"
+  TV=$(curl -s https://api.github.com/repos/aquasecurity/trivy/releases/latest |
+       sed -n 's/.*"tag_name": *"v\([0-9.]*\)".*/\1/p' | head -1)
+  TMPD=$(mktemp -d)
+  curl -sL -o "$TMPD/trivy.tgz" \
+    "https://github.com/aquasecurity/trivy/releases/download/v$TV/trivy_${TV}_Linux-64bit.tar.gz"
+  ( cd "$TMPD" && tar xzf trivy.tgz trivy )
+  mv "$TMPD/trivy" "$BIN/trivy"; chmod +x "$BIN/trivy"; rm -rf "$TMPD"
+fi
+log "trivy: $(trivy --version 2>/dev/null | head -1)"
+
+if [ "$DRY" = 1 ]; then
+  log "DRY RUN: listing planned targets only"
+fi
+
+# ---------- 2. container image scans ----------------------------------------
+# image ref list (digest-pinned) from inventory.json docker_containers
+python3 - "$INVENTORY" > "$OUT/images.tsv" <<'PY'
+import json, sys
+inv = json.load(open(sys.argv[1]))
+for c in inv.get("docker_containers", []):
+    image, tag, dig = c.get("image",""), c.get("tag","latest"), c.get("image_digest","") or ""
+    if dig.startswith("sha256:"):
+        ref = f"{image}@{dig}"          # bare digest from docker inspect -> prefix repo
+    elif "@" in dig:
+        ref = dig if dig.split("/")[0].find(".") >= 0 else f"docker.io/{dig}"
+    else:
+        ref = f"{image}:{tag}"
+        if ref.split("/")[0].find(".") < 0 and "/" in image:
+            ref = "docker.io/" + ref    # e.g. registry-owned/community images
+    host = c.get("host_guest","?"); name = c.get("container","?")
+    print(f"{host}\t{name}\t{ref}")
+PY
+
+if [ "$SCOPE" != guests ]; then
+  n=0
+  while IFS="$(printf '\t')" read -r host name ref; do
+    n=$((n+1))
+    log "image $n: $ref"
+    [ "$DRY" = 1 ] && continue
+    if ! trivy image --quiet --format json -o "$RAW/p3-img-$n.json" "$ref" 2>"$RAW/p3-img-$n.err"; then
+      log "  FAILED: $(head -c 200 "$RAW/p3-img-$n.err")"
+    fi
+  done < "$OUT/images.tsv"
+fi
+
+# ---------- 3. guest OS package scans ----------------------------------------
+# For every apt-based guest: dpkg status + os-release are collected read-only
+# through the hypervisor node:
+#   ssh root@<node_ip> pct exec <vmid> -- cat /var/lib/dpkg/status
+#   ssh root@<node_ip> pct exec <vmid> -- cat /etc/os-release
+# (For VMs, a direct-SSH fallback collects the same files, e.g.
+#  ssh root@10.10.0.53 cat /var/lib/dpkg/status — example address.)
+# Trivy needs etc/debian_version (and etc/lsb-release for Ubuntu) in the stub
+# rootfs or it reports family=none.
+python3 - "$INVENTORY" > "$OUT/guests.tsv" <<'PY'
+import json, sys
+inv = json.load(open(sys.argv[1]))
+for g in inv.get("guests", []):
+    os_name = g.get("os", "")
+    if g.get("type") == "VM" and "Home Assistant OS" in os_name:
+        continue  # appliance images without dpkg are not scannable this way
+    print("%s\t%s\t%s\t%s\t%s\t%s" % (g["node"], g["vmid"], g["id"].replace(" ","_"),
+                                   g["node_ip"], (g.get("ips") or [{}])[0].get("ip",""),
+                                   g.get("type","")))
+PY
+
+if [ "$SCOPE" != images ]; then
+  # Running kernel per hypervisor node (read-only): feeds the host-kernel section.
+  : > "$OUT/node-kernels.tsv"
+  if [ "$DRY" != 1 ]; then
+    for nip in $(cut -f4 "$OUT/guests.tsv" | sort -u); do
+      k=$($SSH "root@$nip" "uname -r" 2>/dev/null || echo UNKNOWN)
+      printf '%s\t%s\n' "$nip" "$k" >> "$OUT/node-kernels.tsv"
+      log "node $nip running kernel: $k"
+    done
+  fi
+  : > "$RAW/p3-mixed-release.txt"
+  while IFS="$(printf '\t')" read -r node vmid gname node_ip gip gtype; do
+    log "guest: $gname (type=$gtype)"
+    dpkg_f="$RAW/p3-dpkg-$gname.txt"; osr_f="$RAW/p3-osrel-$gname.txt"
+    sshd_f="$RAW/p3-sshd-$gname.txt"
+    if [ "$DRY" = 1 ]; then continue; fi
+    if [ "$gtype" = "LXC" ]; then
+      $SSH "root@$node_ip" "pct exec $vmid -- cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED $gname"
+      $SSH "root@$node_ip" "pct exec $vmid -- cat /etc/os-release" > "$osr_f" 2>>"$RAW/guest-collect.err" || true
+      # Applicability probes for musl-no-PAM sshd CVEs: musl link count + UsePAM.
+      # Not applicable when sshd absent, not musl-linked, or PAM is used.
+      $SSH "root@$node_ip" "pct exec $vmid -- sh -c 'command -v sshd >/dev/null 2>&1 || { echo NO_SSHD; exit 0; }; ldd \$(command -v sshd) 2>/dev/null | grep -c musl; (sshd -T 2>/dev/null | grep -i usepam) || (grep -ri \"^UsePAM\" /etc/ssh/sshd_config 2>/dev/null) || echo USEPAM_UNKNOWN; exit 0'" > "$sshd_f" 2>>"$RAW/guest-collect.err" || true
+    fi
+    if [ ! -s "$dpkg_f" ] && [ -n "$gip" ]; then
+      # VM fallback: direct SSH
+      $SSH "root@$gip" "cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED (ssh) $gname"
+      $SSH "root@$gip" "cat /etc/os-release" > "$osr_f" 2>>"$RAW/guest-collect.err" || true
+      $SSH "root@$gip" "sh -c 'command -v sshd >/dev/null 2>&1 || { echo NO_SSHD; exit 0; }; ldd \$(command -v sshd) 2>/dev/null | grep -c musl; (sshd -T 2>/dev/null | grep -i usepam) || (grep -ri \"^UsePAM\" /etc/ssh/sshd_config 2>/dev/null) || echo USEPAM_UNKNOWN; exit 0'" > "$sshd_f" 2>>"$RAW/guest-collect.err" || true
+    fi
+    [ -s "$dpkg_f" ] || { log "  skip scan (no dpkg data) $gname"; continue; }
+    # Mixed-release detection (e.g. os-release=new release but packages=old
+    # release): a scanner would compare old-release versions against new-release
+    # advisories and inflate counts. Flag the guest and skip the OS count.
+    mixed=$(python3 - "$osr_f" "$dpkg_f" <<'PY'
+import sys, re
+osr, dpk = sys.argv[1], sys.argv[2]
+cod = ""
+try:
+    for l in open(osr, encoding="utf-8", errors="replace"):
+        if l.startswith("VERSION_CODENAME="):
+            cod = l.split("=", 1)[1].strip().strip('"')
+except OSError:
+    pass
+# pairs of adjacent Debian releases; extend for your fleet's releases
+other = {"trixie": "bookworm|deb12", "bookworm": "trixie|deb13"}.get(cod)
+if not other:
+    print("OK"); sys.exit(0)
+pat = re.compile(other)
+tot = mixedv = 0
+for l in open(dpk, encoding="utf-8", errors="replace"):
+    if l.startswith("Version:"):
+        tot += 1
+        if pat.search(l):
+            mixedv += 1
+print("MIXED_RELEASE" if (tot > 50 and mixedv * 5 > tot) else "OK")
+PY
+) || mixed=OK
+    if [ "$mixed" = "MIXED_RELEASE" ]; then
+      log "  MIXED-RELEASE $gname (os-release vs package versions disagree) — skipping inflated OS vuln count"
+      printf '%s\tos-release=%s\n' "$gname" "$(grep '^VERSION_CODENAME=' "$osr_f" 2>/dev/null | cut -d= -f2)" >> "$RAW/p3-mixed-release.txt"
+      continue
+    fi
+    stub="$OUT/rootfs/$gname"
+    mkdir -p "$stub/etc" "$stub/var/lib/dpkg"
+    cp "$dpkg_f" "$stub/var/lib/dpkg/status"
+    if [ -s "$osr_f" ]; then cp "$osr_f" "$stub/etc/os-release"; else printf 'ID=debian\nVERSION_ID="13"\n' > "$stub/etc/os-release"; fi
+    # Trivy OS detection needs debian_version; Ubuntu needs lsb-release
+    if grep -q '^ID=ubuntu' "$stub/etc/os-release" 2>/dev/null; then
+      v=$(grep '^VERSION_ID=' "$stub/etc/os-release" | cut -d'"' -f2)
+      pretty=$(grep '^PRETTY_NAME=' "$stub/etc/os-release" | cut -d'"' -f2)
+      printf 'DISTRIB_ID=Ubuntu\nDISTRIB_RELEASE=%s\nDISTRIB_DESCRIPTION="%s"\n' "$v" "$pretty" > "$stub/etc/lsb-release"
+    else
+      v=$(grep '^DEBIAN_VERSION_FULL=' "$stub/etc/os-release" | cut -d= -f2 | tr -d '"')
+      [ -n "$v" ] || v=$(grep '^VERSION_ID=' "$stub/etc/os-release" | cut -d= -f2 | tr -d '"')
+    fi
+    [ -n "$v" ] && { echo "$v" > "$stub/etc/debian_version"; mkdir -p "$stub/usr/lib"; echo "$v" > "$stub/usr/lib/debian_version"; }
+    if ! trivy rootfs --quiet --scanners vuln --format json -o "$RAW/p3-guest-$gname.json" "$stub" 2>>"$RAW/guest-scan.err"; then
+      log "  SCAN FAILED $gname"
+    fi
+  done < "$OUT/guests.tsv"
+fi
+
+# ---------- 4. KEV + EPSS enrichment + summary --------------------------------
+if [ "$DRY" = 1 ]; then
+  log "dry-run complete; planned images: $(wc -l < "$OUT/images.tsv"), guests: $(wc -l < "$OUT/guests.tsv")"
+  exit 0
+fi
+
+KEV_URL="${KEV_URL:-https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json}"
+curl -sL -o "$RAW/kev.json" "$KEV_URL" || log "KEV download failed (continuing without)"
+
+python3 - "$RAW" "$OUT/summary.json" "$OUT" <<'PY'
+import json, glob, os, sys, urllib.request, urllib.parse, time, collections
+raw, out, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
+sev = ["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"]
+SSHOLE = os.environ.get("SSHOLE_CVE", "CVE-2026-123158")  # musl-no-PAM sshd only
+EPSS_URL = os.environ.get("EPSS_URL", "https://api.first.org/data/v1/epss")
+# sshd applicability probes: line1 = musl link count, line2 = usepam state
+probes = {}
+for p in glob.glob(os.path.join(raw, "p3-sshd-*.txt")):
+    g = os.path.basename(p)[len("p3-sshd-"):-4]
+    lines = [l.strip() for l in open(p, errors="replace") if l.strip()]
+    probes[g] = lines
+def sshole_na(guest):
+    lines = probes.get(guest)
+    if lines is None: return False
+    if lines and lines[0] == "NO_SSHD": return True
+    musl0 = len(lines) > 0 and lines[0] == "0"
+    usepam_yes = len(lines) > 1 and "yes" in lines[1].lower()
+    return musl0 or usepam_yes
+mixed_guests = []
+mp = os.path.join(raw, "p3-mixed-release.txt")
+if os.path.exists(mp):
+    mixed_guests = [l.split("\t")[0] for l in open(mp) if l.strip()]
+node_kernels = {}
+nk = os.path.join(outdir, "node-kernels.tsv")
+if os.path.exists(nk):
+    for l in open(nk):
+        if "\t" in l: ip, k = l.rstrip("\n").split("\t", 1); node_kernels[ip] = k
+assets, cve_assets, cve_rows = {}, collections.defaultdict(list), collections.defaultdict(list)
+kernel_cves = collections.defaultdict(lambda: {"severities": set(), "assets": set()})
+for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))):
+    try: d = json.load(open(p))
+    except Exception: continue
+    name = d.get("ArtifactName") or os.path.basename(p)
+    if "/rootfs/" in name: name = name.split("/rootfs/")[-1]
+    cnt = collections.Counter()
+    for r in d.get("Results", []):
+        for v in r.get("Vulnerabilities") or []:
+            cnt[v.get("Severity","UNKNOWN")] += 1
+            # linux-libc-dev = kernel headers in container guests, not a running
+            # kernel: host-kernel exposure, not a guest finding.
+            if v.get("PkgName") == "linux-libc-dev":
+                kc = kernel_cves[v["VulnerabilityID"]]
+                kc["severities"].add(v.get("Severity","UNKNOWN"))
+                kc["assets"].add(name)
+                continue
+            cve_assets[v["VulnerabilityID"]].append(name)
+            cve_rows[v["VulnerabilityID"]].append((name, v.get("PkgName"), v.get("Severity"), v.get("FixedVersion")))
+    assets[name] = {"total": sum(cnt.values()), "counts": {s: cnt.get(s,0) for s in sev}}
+kev = {}
+kp = os.path.join(raw,"kev.json")
+if os.path.exists(kp):
+    try:
+        kev = {v["cveID"]: v for v in json.load(open(kp))["vulnerabilities"]}
+    except Exception: pass
+# EPSS for HIGH/CRIT candidates, batches of 90
+cand = sorted({c for c, rows in cve_rows.items() if any(r[2] in ("HIGH","CRITICAL") for r in rows)} | set(kev) | set(kernel_cves))
+epss = {}
+for i in range(0, len(cand), 90):
+    data = urllib.parse.urlencode({"cve": ",".join(cand[i:i+90])}).encode()
+    req = urllib.request.Request(EPSS_URL, data=data,
+        headers={"Content-Type":"application/x-www-form-urlencoded","User-Agent":"Mozilla/5.0"})
+    for a in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                for e in json.load(r).get("data", []):
+                    epss[e["cve"]] = (float(e["epss"]), float(e.get("percentile") or 0))
+            break
+        except Exception:
+            time.sleep(3)
+    time.sleep(0.3)
+focus = (set(kev) | {c for c,v in epss.items() if v[0] > 0.1}) & set(cve_rows)
+# Applicability filter: drop guest rows where sshd is not musl-linked or uses
+# PAM; if every row is n/a the CVE leaves top_findings entirely and is reported
+# under not_applicable instead.
+not_applicable = []
+if SSHOLE in cve_rows:
+    live, na = [], []
+    for r in cve_rows[SSHOLE]:
+        (na if sshole_na(r[0]) else live).append(r)
+    if na:
+        not_applicable.append({"cve": SSHOLE, "assets": sorted({r[0] for r in na}),
+            "reason": "sshd not musl-linked or UsePAM yes (this CVE affects musl-no-PAM sshd only)"})
+    if live: cve_rows[SSHOLE] = live
+    else:
+        del cve_rows[SSHOLE]
+        focus.discard(SSHOLE)
+top = []
+for cve in focus:
+    rows = cve_rows.get(cve, [])
+    if not rows: continue
+    top.append({"cve": cve, "kev": cve in kev,
+                "kev_name": kev[cve].get("vulnerabilityName") if cve in kev else None,
+                "epss": epss.get(cve,(0,0))[0],
+                "severities": sorted({r[2] for r in rows}),
+                "packages": sorted({(r[1], r[3]) for r in rows})[:8],
+                "assets": sorted(set(r[0] for r in rows))})
+top.sort(key=lambda x: (not x["kev"], -x["epss"]))
+host_kernel = {"node_running_kernels": node_kernels,
+               "note": "linux-libc-dev in container guests is kernel headers; guests share the host kernels. Remediation: reboot nodes into the installed fixed kernel.",
+               "cves": [{"cve": c, "kev": c in kev, "epss": epss.get(c,(0,0))[0],
+                         "severities": sorted(v["severities"]),
+                         "reported_on_guests": sorted(v["assets"])}
+                        for c, v in sorted(kernel_cves.items())]}
+json.dump({"date": time.strftime("%F"), "assets": assets,
+           "kev_catalog": kev.get("__meta__",{}), "top_findings": top[:50],
+           "host_kernel_exposure": host_kernel,
+           "mixed_release_guests": mixed_guests,
+           "not_applicable": not_applicable,
+           "kev_hit_count": len({c for c in focus if c in kev})},
+          open(out,"w"), indent=1)
+print("summary written:", out, "| assets:", len(assets), "| KEV hits:", len({c for c in focus if c in kev}),
+      "| host-kernel CVEs:", len(kernel_cves), "| mixed-release guests:", mixed_guests,
+      "| not-applicable:", [n["cve"] for n in not_applicable])
+PY
+log "done. outputs in $OUT"
