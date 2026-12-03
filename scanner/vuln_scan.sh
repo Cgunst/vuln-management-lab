@@ -17,9 +17,10 @@
 #   raw/p3-sshd-<guest>.txt    sshd applicability probes (musl links / UsePAM)
 #   raw/p3-mixed-release.txt   guests flagged MIXED-RELEASE (skipped, no counts)
 #   raw/kev.json               CISA KEV catalog
-#   node-kernels.tsv           running kernel per hypervisor node (uname -r)
+#   node-kernels.tsv           running + installed kernels per hypervisor node
 #   summary.json               counts, KEV/EPSS-enriched top findings,
-#                              host-kernel exposure + not-applicable sections
+#                              per-node kernel status (PATCHED/PENDING-REBOOT/
+#                              VULNERABLE), kernel-header findings, not-applicable
 set -eu
 
 # --- configuration ----------------------------------------------------------
@@ -37,6 +38,9 @@ DRY=0
 # A CVE that only affects sshd linked against musl WITHOUT PAM (practically:
 # Alpine-style images). Add similar CVE ids as needed; probes decide per host.
 export SSHOLE_CVE="${SSHOLE_CVE:-CVE-2026-123158}"
+# Fixed-in kernel version for the kernel-class findings on YOUR fleet (example
+# value from mine). Per-node status compares the RUNNING kernel against this.
+export KERNEL_FIXED_VER="${KERNEL_FIXED_VER:-7.0.14-29}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -136,9 +140,11 @@ if [ "$SCOPE" != images ]; then
   : > "$OUT/node-kernels.tsv"
   if [ "$DRY" != 1 ]; then
     for nip in $(cut -f4 "$OUT/guests.tsv" | sort -u); do
-      k=$($SSH "root@$nip" "uname -r" 2>/dev/null || echo UNKNOWN)
-      printf '%s\t%s\n' "$nip" "$k" >> "$OUT/node-kernels.tsv"
-      log "node $nip running kernel: $k"
+      raw=$($SSH "root@$nip" 'uname -r; ls -1 /boot 2>/dev/null | sed -n "s/^vmlinuz-//p"' 2>/dev/null || true)
+      k=$(printf '%s\n' "$raw" | head -1); [ -n "$k" ] || k=UNKNOWN
+      inst=$(printf '%s\n' "$raw" | tail -n +2 | paste -sd, -)
+      printf '%s\t%s\t%s\n' "$nip" "$k" "$inst" >> "$OUT/node-kernels.tsv"
+      log "node $nip running kernel: $k (installed: $inst)"
     done
   fi
   : > "$RAW/p3-mixed-release.txt"
@@ -249,7 +255,34 @@ node_kernels = {}
 nk = os.path.join(outdir, "node-kernels.tsv")
 if os.path.exists(nk):
     for l in open(nk):
-        if "\t" in l: ip, k = l.rstrip("\n").split("\t", 1); node_kernels[ip] = k
+        if "\t" in l:
+            parts = l.rstrip("\n").split("\t")
+            ip, run = parts[0], parts[1] if len(parts) > 1 else ""
+            inst = parts[2].split(",") if len(parts) > 2 and parts[2] else ([run] if run else [])
+            node_kernels[ip] = {"running": run, "installed": [i for i in inst if i]}
+node_names = {}
+gt = os.path.join(outdir, "guests.tsv")
+if os.path.exists(gt):
+    for l in open(gt):
+        f = l.rstrip("\n").split("\t")
+        if len(f) >= 4 and f[3]: node_names[f[3]] = f[0]
+import re
+def kver(s):
+    d = re.findall(r"\d+", s or "")
+    return tuple(int(x) for x in d[:4]) or (0,)
+KERNEL_FIXED = os.environ.get("KERNEL_FIXED_VER", "7.0.14-29")
+def kernel_status(v):
+    if not v["running"] or v["running"] == "UNKNOWN": return "UNKNOWN"  # SSH failed
+    fx = kver(KERNEL_FIXED)
+    if kver(v["running"]) >= fx: return "PATCHED"
+    if any(kver(i) >= fx for i in v["installed"]): return "PENDING-REBOOT"
+    return "VULNERABLE"
+def reboot_available(v):
+    # General ongoing check, independent of the fixed-in campaign: the newest
+    # installed kernel is newer than the running one.
+    if not v["running"] or v["running"] == "UNKNOWN" or not v["installed"]: return None
+    newest = max(v["installed"], key=kver)
+    return newest if kver(v["running"]) < kver(newest) else None
 assets, cve_assets, cve_rows = {}, collections.defaultdict(list), collections.defaultdict(list)
 kernel_cves = collections.defaultdict(lambda: {"severities": set(), "assets": set()})
 for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))):
@@ -260,14 +293,14 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
     cnt = collections.Counter()
     for r in d.get("Results", []):
         for v in r.get("Vulnerabilities") or []:
-            cnt[v.get("Severity","UNKNOWN")] += 1
-            # linux-libc-dev = kernel headers in container guests, not a running
-            # kernel: host-kernel exposure, not a guest finding.
+            # linux-libc-dev = kernel headers in guests, not a running kernel:
+            # counted in the kernel-header section only, never in headline counts.
             if v.get("PkgName") == "linux-libc-dev":
                 kc = kernel_cves[v["VulnerabilityID"]]
                 kc["severities"].add(v.get("Severity","UNKNOWN"))
                 kc["assets"].add(name)
                 continue
+            cnt[v.get("Severity","UNKNOWN")] += 1
             cve_assets[v["VulnerabilityID"]].append(name)
             cve_rows[v["VulnerabilityID"]].append((name, v.get("PkgName"), v.get("Severity"), v.get("FixedVersion")))
     assets[name] = {"total": sum(cnt.values()), "counts": {s: cnt.get(s,0) for s in sev}}
@@ -278,7 +311,7 @@ if os.path.exists(kp):
         kev = {v["cveID"]: v for v in json.load(open(kp))["vulnerabilities"]}
     except Exception: pass
 # EPSS for HIGH/CRIT candidates, batches of 90
-cand = sorted({c for c, rows in cve_rows.items() if any(r[2] in ("HIGH","CRITICAL") for r in rows)} | set(kev) | set(kernel_cves))
+cand = sorted({c for c, rows in cve_rows.items() if any(r[2] in ("HIGH","CRITICAL") for r in rows)} | set(kev))
 epss = {}
 for i in range(0, len(cand), 90):
     data = urllib.parse.urlencode({"cve": ",".join(cand[i:i+90])}).encode()
@@ -320,21 +353,34 @@ for cve in focus:
                 "packages": sorted({(r[1], r[3]) for r in rows})[:8],
                 "assets": sorted(set(r[0] for r in rows))})
 top.sort(key=lambda x: (not x["kev"], -x["epss"]))
-host_kernel = {"node_running_kernels": node_kernels,
-               "note": "linux-libc-dev in container guests is kernel headers; guests share the host kernels. Remediation: reboot nodes into the installed fixed kernel.",
-               "cves": [{"cve": c, "kev": c in kev, "epss": epss.get(c,(0,0))[0],
-                         "severities": sorted(v["severities"]),
-                         "reported_on_guests": sorted(v["assets"])}
-                        for c, v in sorted(kernel_cves.items())]}
+host_kernels = {"fixed_kernel": KERNEL_FIXED,
+                "nodes": [{"ip": ip, "node": node_names.get(ip, ip), "running": v["running"],
+                           "installed": v["installed"], "status": kernel_status(v),
+                           "reboot_available": reboot_available(v)}
+                          for ip, v in sorted(node_kernels.items())],
+                "note": "status compares the RUNNING kernel to the fixed-in version (per-campaign); "
+                        "PENDING-REBOOT = fix installed but not booted; VULNERABLE = fix not installed; "
+                        "UNKNOWN = node unreachable at scan time. reboot_available is the general "
+                        "ongoing check: newest installed kernel newer than the running one."}
 json.dump({"date": time.strftime("%F"), "assets": assets,
            "kev_catalog": kev.get("__meta__",{}), "top_findings": top[:50],
-           "host_kernel_exposure": host_kernel,
+           "host_kernels": host_kernels,
+           "kernel_header_findings": {"package": "linux-libc-dev",
+               "distinct_cves": len(kernel_cves),
+               "note": "guest kernel-header packages: N, not host exposure",
+               "cves": [{"cve": c, "severities": sorted(v["severities"]),
+                         "reported_on_guests": sorted(v["assets"])}
+                        for c, v in sorted(kernel_cves.items())]},
            "mixed_release_guests": mixed_guests,
            "not_applicable": not_applicable,
            "kev_hit_count": len({c for c in focus if c in kev})},
           open(out,"w"), indent=1)
 print("summary written:", out, "| assets:", len(assets), "| KEV hits:", len({c for c in focus if c in kev}),
-      "| host-kernel CVEs:", len(kernel_cves), "| mixed-release guests:", mixed_guests,
+      "| nodes:", "; ".join(f"{node_names.get(ip,ip)}={kernel_status(v)}(running {v['running']})"
+                            + (f" REBOOT-AVAILABLE(newest {reboot_available(v)})" if reboot_available(v) else "")
+                            for ip, v in sorted(node_kernels.items())),
+      "| guest kernel-header CVEs (not host exposure):", len(kernel_cves),
+      "| mixed-release guests:", mixed_guests,
       "| not-applicable:", [n["cve"] for n in not_applicable])
 PY
 log "done. outputs in $OUT"

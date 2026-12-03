@@ -78,10 +78,18 @@ The corrections became code, not notes (see [`scanner/vuln_scan.sh`](scanner/vul
 - **Applicability filter:** probes sshd (musl links, `UsePAM`) and reports the CVE as
   *not applicable* per host instead of ranking it; all rows n/a → the CVE leaves the
   top list entirely.
-- **Host-kernel section:** `linux-libc-dev` findings move to a separate section
-  compared against the **running** node kernel.
 - **Mixed-release detection:** when a majority of package version strings disagree
   with os-release, the guest is flagged and *skipped* — no inflated count is produced.
+- **Host-kernel status checks kernels, not headers:** the first version counted
+  guest `linux-libc-dev` findings — package-DB state that says nothing about what
+  the nodes are actually running. The scanner now reads each hypervisor node's
+  running kernel plus installed kernels (read-only SSH) and classifies every node
+  PATCHED / PENDING-REBOOT / VULNERABLE against a configurable fixed-in version
+  (UNKNOWN when a node is unreachable at scan time). That fixed-in comparison is
+  per-campaign; the scanner also flags REBOOT-AVAILABLE whenever the running
+  kernel is older than the newest installed one — the general, ongoing check;
+  guest kernel-header packages are still reported, but as a separate low-signal
+  count excluded from the headline numbers.
 - Raw scan JSON goes to a dated directory **outside every repo** (scan output maps
   every vulnerable package version in the fleet; that shouldn't live in git).
 
