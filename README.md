@@ -67,8 +67,9 @@ applicability is a separate, verified judgment.
 The KEV-listed **Brotli CVE-2026-111497** (EPSS 0.826, fix available) was patched on
 all 7 patched guests in one change window — snapshot → `apt-get upgrade` per guest →
 verify fixed version + services active. Held-back packages were noted, not forced.
-The rest of the verified-real tail resolved into two planned actions: node reboots
-(kernel-class items share the host kernel) and rebuilding one stale guest.
+The rest of the verified-real tail resolved into three follow-ups. pve-main was
+rebooted into the patched kernel; pve-mini's reboot is pending a human-approved
+maintenance window. The rebuild of one stale guest is pending a rebuild-path decision.
 
 ## How the scanner changed afterwards
 
@@ -84,13 +85,19 @@ The corrections became code, not notes (see [`scanner/vuln_scan.sh`](scanner/vul
 - Raw scan JSON goes to a dated directory **outside every repo** (scan output maps
   every vulnerable package version in the fleet; that shouldn't live in git).
 
+<!-- TODO(portfolio): the scan now runs as a scheduled weekly job. After TWO
+     successful scheduled runs, add a line to the Method or scanner section, e.g.
+     "The loop runs unattended on a weekly schedule." Do NOT add it before then. -->
+
 ## Limits (stated honestly)
 
 - Applicability probing is only as broad as the probes I've written — musl/PAM was
   one CVE class I checked *because a human asked "is this actually applicable?"*.
 - Hosts outside the apt/dpkg world (appliance VMs, cameras, network gear with gated
   credentials) weren't scannable this way; they're listed as unscanned **with reasons**
-  rather than silently missing.
+  rather than silently missing. The Talos control-plane VMs (300–302) are the same
+  case: an immutable OS with no package database has nothing for a dpkg-based
+  guest scan to read.
 - A scan is a snapshot; stale package lists still poison results upstream of any
   enrichment. The scanner reports what package management believes.
 - Exposure assessment assumes the firewall state I read at scan time is the state
