@@ -291,6 +291,7 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
     name = d.get("ArtifactName") or os.path.basename(p)
     if "/rootfs/" in name: name = name.split("/rootfs/")[-1]
     cnt = collections.Counter()
+    fixn = 0
     for r in d.get("Results", []):
         for v in r.get("Vulnerabilities") or []:
             # linux-libc-dev = kernel headers in guests, not a running kernel:
@@ -301,9 +302,10 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
                 kc["assets"].add(name)
                 continue
             cnt[v.get("Severity","UNKNOWN")] += 1
+            if v.get("FixedVersion"): fixn += 1
             cve_assets[v["VulnerabilityID"]].append(name)
             cve_rows[v["VulnerabilityID"]].append((name, v.get("PkgName"), v.get("Severity"), v.get("FixedVersion")))
-    assets[name] = {"total": sum(cnt.values()), "counts": {s: cnt.get(s,0) for s in sev}}
+    assets[name] = {"total": sum(cnt.values()), "fixable": fixn, "counts": {s: cnt.get(s,0) for s in sev}}
 kev = {}
 kp = os.path.join(raw,"kev.json")
 if os.path.exists(kp):
