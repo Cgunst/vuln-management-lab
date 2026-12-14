@@ -126,12 +126,19 @@ fi
 python3 - "$INVENTORY" > "$OUT/guests.tsv" <<'PY'
 import json, sys
 inv = json.load(open(sys.argv[1]))
+# Parent-node IP lookup: guest rows may omit node_ip; fall back to the hosts[]
+# table so one missing field cannot kill the whole scan (KeyError observed in
+# production 2026-12-12 when a schema-drift row lacked node_ip).
+node_ips = {h.get("name"): h.get("ip") for h in inv.get("hosts", [])
+            if isinstance(h, dict) and isinstance(h.get("name"), str)
+            and isinstance(h.get("ip"), str)}
 for g in inv.get("guests", []):
     os_name = g.get("os", "")
     if g.get("type") == "VM" and "Home Assistant OS" in os_name:
         continue  # appliance images without dpkg are not scannable this way
+    node_ip = g.get("node_ip") or node_ips.get(g.get("node"), "")
     print("%s\t%s\t%s\t%s\t%s\t%s" % (g["node"], g["vmid"], g["id"].replace(" ","_"),
-                                   g["node_ip"], (g.get("ips") or [{}])[0].get("ip",""),
+                                   node_ip, (g.get("ips") or [{}])[0].get("ip",""),
                                    g.get("type","")))
 PY
 
@@ -139,7 +146,7 @@ if [ "$SCOPE" != images ]; then
   # Running kernel per hypervisor node (read-only): feeds the host-kernel section.
   : > "$OUT/node-kernels.tsv"
   if [ "$DRY" != 1 ]; then
-    for nip in $(cut -f4 "$OUT/guests.tsv" | sort -u); do
+    for nip in $(cut -f4 "$OUT/guests.tsv" | sed '/^$/d' | sort -u); do
       raw=$($SSH "root@$nip" 'uname -r; ls -1 /boot 2>/dev/null | sed -n "s/^vmlinuz-//p"' 2>/dev/null || true)
       k=$(printf '%s\n' "$raw" | head -1); [ -n "$k" ] || k=UNKNOWN
       inst=$(printf '%s\n' "$raw" | tail -n +2 | paste -sd, -)
@@ -148,11 +155,23 @@ if [ "$SCOPE" != images ]; then
     done
   fi
   : > "$RAW/p3-mixed-release.txt"
-  while IFS="$(printf '\t')" read -r node vmid gname node_ip gip gtype; do
+  : > "$RAW/p3-skipped-guests.txt"
+  # POSIX dash gotchas: IFS=<tab> collapses EMPTY fields (tab is IFS whitespace),
+  # which shifted gip/gtype one slot left for guests with no observed IP; and the
+  # cron wrapper runs this with /bin/sh (dash), so no bash-only here-strings.
+  # Re-split on \x01: non-whitespace delimiter preserves empty fields and cannot
+  # appear in a TSV value.
+  tr '\t' '\001' < "$OUT/guests.tsv" > "$OUT/guests.x01.tsv"
+  while IFS="$(printf '\001')" read -r node vmid gname node_ip gip gtype; do
     log "guest: $gname (type=$gtype)"
     dpkg_f="$RAW/p3-dpkg-$gname.txt"; osr_f="$RAW/p3-osrel-$gname.txt"
     sshd_f="$RAW/p3-sshd-$gname.txt"
     if [ "$DRY" = 1 ]; then continue; fi
+    if [ -z "$node_ip" ]; then
+      log "  SKIP (no parent-node IP; guest not collected) $gname"
+      printf '%s\n' "$gname" >> "$RAW/p3-skipped-guests.txt"
+      continue
+    fi
     if [ "$gtype" = "LXC" ]; then
       $SSH "root@$node_ip" "pct exec $vmid -- cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED $gname"
       $SSH "root@$node_ip" "pct exec $vmid -- cat /etc/os-release" > "$osr_f" 2>>"$RAW/guest-collect.err" || true
@@ -216,7 +235,8 @@ PY
     if ! trivy rootfs --quiet --scanners vuln --format json -o "$RAW/p3-guest-$gname.json" "$stub" 2>>"$RAW/guest-scan.err"; then
       log "  SCAN FAILED $gname"
     fi
-  done < "$OUT/guests.tsv"
+  done < "$OUT/guests.x01.tsv"
+  rm -f "$OUT/guests.x01.tsv"
 fi
 
 # ---------- 4. KEV + EPSS enrichment + summary --------------------------------
@@ -247,6 +267,15 @@ def sshole_na(guest):
     musl0 = len(lines) > 0 and lines[0] == "0"
     usepam_yes = len(lines) > 1 and "yes" in lines[1].lower()
     return musl0 or usepam_yes
+skipped_guests = []
+sp = os.path.join(raw, "p3-skipped-guests.txt")
+if os.path.exists(sp):
+    skipped_guests = [l.strip() for l in open(sp) if l.strip()]
+n_planned = 0
+gt_tsv = os.path.join(outdir, "guests.tsv")
+if os.path.exists(gt_tsv):
+    with open(gt_tsv) as fh:
+        n_planned = sum(1 for l in fh if l.strip())
 mixed_guests = []
 mp = os.path.join(raw, "p3-mixed-release.txt")
 if os.path.exists(mp):
@@ -374,6 +403,8 @@ json.dump({"date": time.strftime("%F"), "assets": assets,
                          "reported_on_guests": sorted(v["assets"])}
                         for c, v in sorted(kernel_cves.items())]},
            "mixed_release_guests": mixed_guests,
+           "guests_planned": n_planned,
+           "guests_skipped": skipped_guests,
            "not_applicable": not_applicable,
            "kev_hit_count": len({c for c in focus if c in kev})},
           open(out,"w"), indent=1)
@@ -383,6 +414,7 @@ print("summary written:", out, "| assets:", len(assets), "| KEV hits:", len({c f
                             for ip, v in sorted(node_kernels.items())),
       "| guest kernel-header CVEs (not host exposure):", len(kernel_cves),
       "| mixed-release guests:", mixed_guests,
+      "| planned guests:", n_planned, "| skipped guests:", skipped_guests,
       "| not-applicable:", [n["cve"] for n in not_applicable])
 PY
 log "done. outputs in $OUT"
