@@ -51,6 +51,35 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$OUT" ] || OUT="${SCAN_DATA_DIR:-$HOME/scan-data}/$DATE"
+# One heartbeat per complete fleet run, including manual runs. A preview or
+# partial inventory must never clear the weekly fleet alarm.
+hc_ping() {
+    printf 'url = "%s%s"\n' "$hc_url" "$1" | curl -q -fsS --proto '=https' --connect-timeout 4 --max-time 10 --retry 2 --config - >/dev/null 2>&1
+}
+hc_finish() {
+    scan_rc=$?
+    trap - 0 HUP INT TERM
+    suffix=/fail
+    if [ "$scan_rc" -eq 0 ]; then suffix=''; fi
+    if ! hc_ping "$suffix"; then
+        echo "Healthchecks delivery failed (scanner exit $scan_rc)" >&2
+        if [ "$scan_rc" -eq 0 ]; then scan_rc=75; fi
+    fi
+    exit "$scan_rc"
+}
+if [ "$DRY" = 0 ] && [ "$SCOPE" = all ]; then
+    hc_url=${HC_PING_HERMES_WEEKLY_VULN_SCAN:-}
+    unset HC_PING_HERMES_WEEKLY_VULN_SCAN
+    if [ -n "$hc_url" ]; then
+        case "$hc_url" in https://*) ;; *) exit 78 ;; esac
+        case "$hc_url" in *[!A-Za-z0-9:/._-]*) exit 78 ;; esac
+        trap hc_finish 0
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        hc_ping /start || echo 'Healthchecks start delivery failed' >&2
+    fi
+fi
 RAW="$OUT/raw"
 mkdir -p "$RAW" "$BIN"
 export PATH="$BIN:$PATH"
