@@ -365,10 +365,16 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
             cve_rows[v["VulnerabilityID"]].append((name, v.get("PkgName"), v.get("Severity"), v.get("FixedVersion")))
     assets[name] = {"total": sum(cnt.values()), "fixable": fixn, "counts": {s: cnt.get(s,0) for s in sev}}
 kev = {}
+kev_meta = {}
 kp = os.path.join(raw,"kev.json")
 if os.path.exists(kp):
     try:
-        kev = {v["cveID"]: v for v in json.load(open(kp))["vulnerabilities"]}
+        feed = json.load(open(kp))
+        kev = {v["cveID"]: v for v in feed["vulnerabilities"]}
+        # Feed-level provenance; the old code looked up a "__meta__" key that
+        # exists in neither the feed nor this cveID-keyed dict, so the summary's
+        # kev_catalog section was always {}.
+        kev_meta = {k: feed[k] for k in ("title", "catalogVersion", "dateReleased", "count") if k in feed}
     except Exception: pass
 # EPSS for HIGH/CRIT candidates, batches of 90
 cand = sorted({c for c, rows in cve_rows.items() if any(r[2] in ("HIGH","CRITICAL") for r in rows)} | set(kev))
@@ -422,12 +428,20 @@ host_kernels = {"fixed_kernel": KERNEL_FIXED,
                         "PENDING-REBOOT = fix installed but not booted; VULNERABLE = fix not installed; "
                         "UNKNOWN = node unreachable at scan time. reboot_available is the general "
                         "ongoing check: newest installed kernel newer than the running one."}
+# KEV catalog section: feed-level provenance + the entries this run matched
+# (focus = KEV + EPSS>0.1 candidates present in the scan results, after the
+# applicability filter — the same set kev_hit_count counts).
+kev_catalog = dict(kev_meta, matched=[
+    {"cveID": c, "vulnerabilityName": kev[c].get("vulnerabilityName"),
+     "dateAdded": kev[c].get("dateAdded"), "dueDate": kev[c].get("dueDate"),
+     "knownRansomwareCampaignUse": kev[c].get("knownRansomwareCampaignUse")}
+    for c in sorted(c for c in focus if c in kev)])
 json.dump({"date": time.strftime("%F"), "assets": assets,
-           "kev_catalog": kev.get("__meta__",{}), "top_findings": top[:50],
+           "kev_catalog": kev_catalog, "top_findings": top[:50],
            "host_kernels": host_kernels,
            "kernel_header_findings": {"package": "linux-libc-dev",
                "distinct_cves": len(kernel_cves),
-               "note": "guest kernel-header packages: N, not host exposure",
+               "note": f"guest kernel-header packages: {len(kernel_cves)}, not host exposure",
                "cves": [{"cve": c, "severities": sorted(v["severities"]),
                          "reported_on_guests": sorted(v["assets"])}
                         for c, v in sorted(kernel_cves.items())]},
