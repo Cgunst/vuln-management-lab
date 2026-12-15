@@ -68,8 +68,9 @@ The KEV-listed **Brotli CVE-2026-111497** (EPSS 0.826, fix available) was patche
 all 7 patched guests in one change window — snapshot → `apt-get upgrade` per guest →
 verify fixed version + services active. Held-back packages were noted, not forced.
 The rest of the verified-real tail resolved into three follow-ups. pve-main was
-rebooted into the patched kernel; pve-mini's reboot is pending a human-approved
-maintenance window. The rebuild of one stale guest is pending a rebuild-path decision.
+rebooted into the patched kernel; pve-mini followed in a later maintenance window —
+the latest scan reports both nodes PATCHED against the campaign's fixed-in kernel.
+The rebuild of one stale guest is still pending a rebuild-path decision.
 
 ## How the scanner changed afterwards
 
@@ -90,6 +91,15 @@ The corrections became code, not notes (see [`scanner/vuln_scan.sh`](scanner/vul
   kernel is older than the newest installed one — the general, ongoing check;
   guest kernel-header packages are still reported, but as a separate low-signal
   count excluded from the headline numbers.
+- **One bad inventory row can't kill the run:** a scheduled run died when one guest
+  row omitted its parent-node IP (a `KeyError` mid-scan). The guest-list builder now
+  falls back to the inventory's host table for node IPs, re-splits the TSV on a
+  non-whitespace delimiter so empty fields can't shift columns, and reports guests
+  that still can't be collected in `guests_skipped` instead of silently dropping them.
+- **Dead-man switch:** when a ping URL is configured, each complete run pings an
+  external health-check service at start and at finish — a non-zero exit pings a fail
+  variant — so a crashed or hung run alerts instead of silently not running. Preview
+  and partial-scope runs never ping, so they can't clear the alarm.
 - Raw scan JSON goes to a dated directory **outside every repo** (scan output maps
   every vulnerable package version in the fleet; that shouldn't live in git).
 
