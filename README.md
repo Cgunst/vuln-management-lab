@@ -99,6 +99,7 @@ The corrections became code, not notes (see [`scanner/vuln_scan.sh`](scanner/vul
 
 ## Limits (stated honestly)
 
+- Image checks use package inventories and cannot detect an `sshd` binary installed outside the package manager.
 - Applicability probing is only as broad as the probes I've written — musl/PAM was
   one CVE class I checked *because a human asked "is this actually applicable?"*.
 - Hosts outside the apt/dpkg world (appliance VMs, cameras, network gear with gated

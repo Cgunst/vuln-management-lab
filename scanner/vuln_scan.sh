@@ -341,6 +341,25 @@ def reboot_available(v):
     if not v["running"] or v["running"] == "UNKNOWN" or not v["installed"]: return None
     newest = max(v["installed"], key=kver)
     return newest if kver(v["running"]) < kver(newest) else None
+# Only a complete OS package inventory can rule out a packaged sshd.
+def no_server_package(results):
+    inventories = [r.get("Packages") for r in results if r.get("Class") == "os-pkgs"]
+    if not inventories:
+        return False
+    for packages in inventories:
+        if not isinstance(packages, list) or not packages:
+            return False
+        for package in packages:
+            name = package.get("Name") if isinstance(package, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                return False
+            name = name.strip().lower().split(":", 1)[0]
+            # Some distributions ship the daemon in the unsplit openssh package.
+            if name in ("openssh", "sshd") or name.startswith(("openssh-server", "openssh-sshd")):
+                return False
+    return True
+
+image_excluded = {}
 assets, cve_assets, cve_rows = {}, collections.defaultdict(list), collections.defaultdict(list)
 kernel_cves = collections.defaultdict(lambda: {"severities": set(), "assets": set()})
 for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))):
@@ -348,6 +367,8 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
     except Exception: continue
     name = d.get("ArtifactName") or os.path.basename(p)
     if "/rootfs/" in name: name = name.split("/rootfs/")[-1]
+    if os.path.basename(p).startswith("p3-img-"):
+        image_excluded[name] = image_excluded.get(name, True) and no_server_package(d.get("Results") or [])
     cnt = collections.Counter()
     fixn = 0
     for r in d.get("Results", []):
@@ -419,9 +440,18 @@ focus = (set(kev) | {c for c,v in epss.items() if v[0] > 0.1}) & set(cve_rows)
 # under not_applicable instead.
 not_applicable = []
 if SSHOLE in cve_rows:
-    live, na = [], []
+    live, na, excluded_images = [], [], set()
     for r in cve_rows[SSHOLE]:
-        (na if sshole_na(r[0]) else live).append(r)
+        if r[0] in image_excluded:
+            if image_excluded[r[0]]:
+                excluded_images.add(r[0])
+            else:
+                live.append(r)
+        else:
+            (na if sshole_na(r[0]) else live).append(r)
+    if excluded_images:
+        not_applicable.append({"cve": SSHOLE, "assets": sorted(excluded_images),
+                               "reason": "no OpenSSH server package installed"})
     if na:
         not_applicable.append({"cve": SSHOLE, "assets": sorted({r[0] for r in na}),
             "reason": "sshd not musl-linked or UsePAM yes (this CVE affects musl-no-PAM sshd only)"})
@@ -454,7 +484,9 @@ host_kernels = {"fixed_kernel": KERNEL_FIXED,
 # entries this run matched, each with an applicability verdict. Applicability
 # probes exist only for the SSHOLE-class CVE; other KEV matches are unprobed
 # (the scanner has no applicability data for them).
-na_by_cve = {n["cve"]: set(n["assets"]) for n in not_applicable}
+na_by_cve = collections.defaultdict(set)
+for exclusion in not_applicable:
+    na_by_cve[exclusion["cve"]].update(exclusion["assets"])
 def kev_applicability(cve, rows):
     if cve != SSHOLE:
         return {"applicability": "unprobed", "applicable_assets": 0,
@@ -462,6 +494,8 @@ def kev_applicability(cve, rows):
     # A missing, empty or inconclusive probe is not a positive result.
     remaining = {r[0] for r in rows}
     def confirmed(asset):
+        if asset in image_excluded:
+            return False
         lines = probes.get(asset, [])
         return (len(lines) >= 2 and lines[0].isdecimal() and int(lines[0]) > 0
                 and lines[1].lower().split() == ["usepam", "no"])
