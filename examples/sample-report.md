@@ -43,7 +43,7 @@ fleet (example addressing `10.10.0.0/16`). Not real findings.
  "kernel_header_findings": {
   "package": "linux-libc-dev",
   "distinct_cves": 1,
-  "note": "guest kernel-header packages: N, not host exposure",
+  "note": "guest kernel-header packages: 1, not host exposure",
   "cves": [
    { "cve": "CVE-2026-555555", "severities": ["LOW"], "reported_on_guests": ["guest-web01", "guest-dns01"] }
   ]
