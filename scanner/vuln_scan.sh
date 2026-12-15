@@ -459,13 +459,20 @@ def kev_applicability(cve, rows):
     if cve != SSHOLE:
         return {"applicability": "unprobed", "applicable_assets": 0,
                 "not_applicable_assets": 0, "unprobed_assets": len({r[0] for r in rows})}
-    applicable = {r[0] for r in rows if r[0] in probes}
+    # A missing, empty or inconclusive probe is not a positive result.
+    remaining = {r[0] for r in rows}
+    def confirmed(asset):
+        lines = probes.get(asset, [])
+        return (len(lines) >= 2 and lines[0].isdecimal() and int(lines[0]) > 0
+                and lines[1].lower().split() == ["usepam", "no"])
+    applicable = {asset for asset in remaining if confirmed(asset)}
     na = na_by_cve.get(cve, set())
-    unprobed = {r[0] for r in rows if r[0] not in probes}
-    status = "applicable" if applicable else ("not_applicable" if na else "unprobed")
+    unprobed = remaining - applicable
+    status = "applicable" if applicable else ("unprobed" if unprobed else "not_applicable")
     return {"applicability": status, "applicable_assets": len(applicable),
             "not_applicable_assets": len(na), "unprobed_assets": len(unprobed)}
-kev_matched = sorted(c for c in focus if c in kev)
+# Keep matches even when every asset was filtered out of top_findings.
+kev_matched = sorted((focus | set(na_by_cve)) & set(kev))
 kev_app = {c: kev_applicability(c, cve_rows.get(c, [])) for c in kev_matched}
 kev_hit_count = sum(1 for c in kev_matched if kev_app[c]["applicability"] == "applicable")
 kev_not_applicable_count = sum(1 for c in kev_matched if kev_app[c]["applicability"] == "not_applicable")
