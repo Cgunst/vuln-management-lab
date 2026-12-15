@@ -364,18 +364,39 @@ for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob
             cve_assets[v["VulnerabilityID"]].append(name)
             cve_rows[v["VulnerabilityID"]].append((name, v.get("PkgName"), v.get("Severity"), v.get("FixedVersion")))
     assets[name] = {"total": sum(cnt.values()), "fixable": fixn, "counts": {s: cnt.get(s,0) for s in sev}}
-kev = {}
-kev_meta = {}
+kev, kev_meta = {}, {}
 kp = os.path.join(raw,"kev.json")
-if os.path.exists(kp):
+def _load_kev(p):
+    # A catalog we can actually use: valid JSON with a non-empty vulnerabilities list.
     try:
-        feed = json.load(open(kp))
-        kev = {v["cveID"]: v for v in feed["vulnerabilities"]}
-        # Feed-level provenance; the old code looked up a "__meta__" key that
-        # exists in neither the feed nor this cveID-keyed dict, so the summary's
-        # kev_catalog section was always {}.
-        kev_meta = {k: feed[k] for k in ("title", "catalogVersion", "dateReleased", "count") if k in feed}
-    except Exception: pass
+        feed = json.load(open(p))
+        if isinstance(feed.get("vulnerabilities"), list) and feed["vulnerabilities"]:
+            return feed
+    except Exception:
+        pass
+    return None
+feed = _load_kev(kp) if os.path.exists(kp) else None
+kev_status, kev_cached_date = ("fresh", None) if feed else ("unavailable", None)
+if feed is None:
+    # Fetch failed or produced garbage: fall back to the most recent cached
+    # kev.json from an earlier scan dir, so one bad fetch can't blind the run.
+    root = os.path.dirname(outdir.rstrip("/"))
+    cands = []
+    for p in glob.glob(os.path.join(root, "*", "raw", "kev.json")):
+        d = os.path.basename(os.path.dirname(os.path.dirname(p)))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) and d < time.strftime("%F"):
+            cands.append((d, p))
+    for d, p in sorted(cands, reverse=True):
+        feed = _load_kev(p)
+        if feed is not None:
+            kev_status, kev_cached_date = "cached", d
+            break
+if feed is not None:
+    kev = {v["cveID"]: v for v in feed["vulnerabilities"]}
+    # Feed-level provenance; the old code looked up a "__meta__" key that
+    # exists in neither the feed nor this cveID-keyed dict, so the summary's
+    # kev_catalog section was always {}.
+    kev_meta = {k: feed[k] for k in ("title", "catalogVersion", "dateReleased", "count") if k in feed}
 # EPSS for HIGH/CRIT candidates, batches of 90
 cand = sorted({c for c, rows in cve_rows.items() if any(r[2] in ("HIGH","CRITICAL") for r in rows)} | set(kev))
 epss = {}
@@ -428,14 +449,34 @@ host_kernels = {"fixed_kernel": KERNEL_FIXED,
                         "PENDING-REBOOT = fix installed but not booted; VULNERABLE = fix not installed; "
                         "UNKNOWN = node unreachable at scan time. reboot_available is the general "
                         "ongoing check: newest installed kernel newer than the running one."}
-# KEV catalog section: feed-level provenance + the entries this run matched
-# (focus = KEV + EPSS>0.1 candidates present in the scan results, after the
-# applicability filter — the same set kev_hit_count counts).
-kev_catalog = dict(kev_meta, matched=[
-    {"cveID": c, "vulnerabilityName": kev[c].get("vulnerabilityName"),
-     "dateAdded": kev[c].get("dateAdded"), "dueDate": kev[c].get("dueDate"),
-     "knownRansomwareCampaignUse": kev[c].get("knownRansomwareCampaignUse")}
-    for c in sorted(c for c in focus if c in kev)])
+# KEV catalog section: status (fresh / cached+date / unavailable — an empty
+# section must never be read as "no matches"), feed-level provenance, and the
+# entries this run matched, each with an applicability verdict. Applicability
+# probes exist only for the SSHOLE-class CVE; other KEV matches are unprobed
+# (the scanner has no applicability data for them).
+na_by_cve = {n["cve"]: set(n["assets"]) for n in not_applicable}
+def kev_applicability(cve, rows):
+    if cve != SSHOLE:
+        return {"applicability": "unprobed", "applicable_assets": 0,
+                "not_applicable_assets": 0, "unprobed_assets": len({r[0] for r in rows})}
+    applicable = {r[0] for r in rows if r[0] in probes}
+    na = na_by_cve.get(cve, set())
+    unprobed = {r[0] for r in rows if r[0] not in probes}
+    status = "applicable" if applicable else ("not_applicable" if na else "unprobed")
+    return {"applicability": status, "applicable_assets": len(applicable),
+            "not_applicable_assets": len(na), "unprobed_assets": len(unprobed)}
+kev_matched = sorted(c for c in focus if c in kev)
+kev_app = {c: kev_applicability(c, cve_rows.get(c, [])) for c in kev_matched}
+kev_hit_count = sum(1 for c in kev_matched if kev_app[c]["applicability"] == "applicable")
+kev_not_applicable_count = sum(1 for c in kev_matched if kev_app[c]["applicability"] == "not_applicable")
+kev_unprobed_count = sum(1 for c in kev_matched if kev_app[c]["applicability"] == "unprobed")
+kev_catalog = {"status": kev_status, "cached_date": kev_cached_date}
+kev_catalog.update(kev_meta)
+kev_catalog["matched"] = [
+    dict({"cveID": c, "vulnerabilityName": kev[c].get("vulnerabilityName"),
+          "dateAdded": kev[c].get("dateAdded"), "dueDate": kev[c].get("dueDate"),
+          "knownRansomwareCampaignUse": kev[c].get("knownRansomwareCampaignUse")},
+         **kev_app[c]) for c in kev_matched]
 json.dump({"date": time.strftime("%F"), "assets": assets,
            "kev_catalog": kev_catalog, "top_findings": top[:50],
            "host_kernels": host_kernels,
@@ -449,9 +490,13 @@ json.dump({"date": time.strftime("%F"), "assets": assets,
            "guests_planned": n_planned,
            "guests_skipped": skipped_guests,
            "not_applicable": not_applicable,
-           "kev_hit_count": len({c for c in focus if c in kev})},
+           "kev_hit_count": kev_hit_count,
+           "kev_not_applicable_count": kev_not_applicable_count,
+           "kev_unprobed_count": kev_unprobed_count},
           open(out,"w"), indent=1)
-print("summary written:", out, "| assets:", len(assets), "| KEV hits:", len({c for c in focus if c in kev}),
+print("summary written:", out, "| assets:", len(assets),
+      "| KEV hits (applicable):", kev_hit_count, "| not-applicable:", kev_not_applicable_count,
+      "| unprobed:", kev_unprobed_count, "| catalog:", kev_status + (f" cached {kev_cached_date}" if kev_cached_date else ""),
       "| nodes:", "; ".join(f"{node_names.get(ip,ip)}={kernel_status(v)}(running {v['running']})"
                             + (f" REBOOT-AVAILABLE(newest {reboot_available(v)})" if reboot_available(v) else "")
                             for ip, v in sorted(node_kernels.items())),
