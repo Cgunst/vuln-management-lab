@@ -2,7 +2,9 @@
 
 `summary.json` in the shape the scanner emits, with invented data on an invented
 fleet. The catalog, vulnerability identifiers and findings are illustrative.
-The image digest is a placeholder, not a pullable reference.
+The addresses use a documentation range. The image digest is a placeholder, not a pullable reference.
+
+Start with `kev_catalog.matched`, then compare it with `top_findings`. The [review guide](../README.md) explains how to prioritize the remaining work.
 
 ```json
 {
@@ -80,7 +82,7 @@ The image digest is a placeholder, not a pullable reference.
    { "cve": "CVE-2026-555555", "severities": ["LOW"], "reported_on_guests": ["guest-web01", "guest-dns01"] }
   ]
  },
- "mixed_release_guests": [ "guest-nvr01" ],
+ "mixed_release_guests": [ "guest-example03" ],
  "guests_planned": 3,
  "guests_skipped": [],
  "not_applicable": [
@@ -114,7 +116,7 @@ The compression library issue still needs investigation on both guests.
   affected asset is `not_applicable`.
 - `status` describes the feed, not exposure. A `cached` feed includes its
   source date in `cached_date`. An `unavailable` feed cannot establish zero matches.
-- `top_findings` puts catalog matches first, then sorts by descending EPSS score
+- `top_findings` puts catalog matches first, then sorts by descending Exploit Prediction Scoring System (EPSS) score
   within each group. `not_applicable` groups exclusions by reason.
 - `host_kernels` compares running kernels with the fixed version. A newer
   installed kernel may still need a reboot. Guest kernel headers are counted
