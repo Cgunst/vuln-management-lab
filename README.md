@@ -6,7 +6,7 @@ The scanner produces a review queue for Linux guests and container images. The f
 
 ## Two scheduled runs
 
-The **December 19, 2026** and **December 26, 2026** scheduled scans both reported `OK`. The agent matched each result to a report written during that run. I count those as completed jobs, not proof of full coverage or remediation.
+The scheduled scans on **December 19, 2026** and **December 26, 2026** both finished with `OK` even though package data was missing for some systems. The agent checked each result against its report. I check coverage separately because a completed job isn’t the same as full coverage.
 
 ## How to review a run
 
