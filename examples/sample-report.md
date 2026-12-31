@@ -83,8 +83,17 @@ Start with `kev_catalog.matched`, then compare it with `top_findings`. The [revi
   ]
  },
  "mixed_release_guests": [ "guest-example03" ],
- "guests_planned": 3,
- "guests_skipped": [],
+ "scan_scope": "all",
+ "guest_package_status": "INCOMPLETE",
+ "guests_planned": 5,
+ "guests_scanned": 2,
+ "guests_missing_package_data": 1,
+ "guests_skipped": ["sample-missing"],
+ "guests_not_supported": 1,
+ "not_supported_guests": [
+   {"id": "sample-appliance", "reason": "This image has no Debian package database."}
+ ],
+ "guest_scan_failures": [],
  "not_applicable": [
   {
    "cve": "CVE-2026-111111",
@@ -102,6 +111,39 @@ Start with `kev_catalog.matched`, then compare it with `top_findings`. The [revi
  "kev_unprobed_count": 1
 }
 ```
+
+## How I count guest coverage
+
+`scanned 2 | missing 1 | not supported 1 | mixed release 1 | scan failures 0`
+
+Two guests produced package scan reports. One required list was missing, so
+the scanner saved the report, printed `INCOMPLETE` and returned exit status 3.
+The appliance cannot provide a Debian package list. The fifth guest supplied
+a list, but its packages and operating system disagreed about the release.
+Neither counts as scanned. Container images do not enter these counts.
+
+I expect a package list unless I add this field to **that guest's inventory
+record**. The scanner requires a reason and skips collection for that guest.
+
+```json
+{
+  "package_scan": {
+    "status": "not_supported",
+    "reason": "This image has no Debian package database."
+  }
+}
+```
+
+An operating system name or a failed read never creates an exception. A
+missing, blank or invalid reason is an inventory error. A failed or empty read
+on a required guest counts as missing. `guests_skipped` lists only those gaps.
+The report always shows the not supported count, even when it is zero.
+
+If the scanner gets a list but cannot produce a usable package scan report,
+it records a scan failure. With no missing lists, that is `FAILED` (exit 4),
+not `INCOMPLETE`. An image-only run reports `NOT_REQUESTED` for guest coverage.
+`OK` means no required list was missing and no guest scan failed. It does not
+mean every guest was assessed or that every package was present in the lists.
 
 ## Reading the report
 
@@ -121,6 +163,6 @@ The compression library issue still needs investigation on both guests.
 - `host_kernels` compares running kernels with the fixed version. A newer
   installed kernel may still need a reboot. Guest kernel headers are counted
   separately in `kernel_header_findings`; they do not establish host exposure.
-- `guests_planned`, `guests_skipped` and `mixed_release_guests` describe coverage.
-  The mixed-release guest is flagged but excluded from the asset totals.
+- `guests_planned` includes every guest in scope, including explicit exceptions.
+  `mixed_release_guests` lists guests held out of the asset totals for review.
   `fixable` counts findings with a published fix.
