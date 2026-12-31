@@ -152,7 +152,7 @@ fi
 #  ssh root@10.10.0.53 cat /var/lib/dpkg/status — example address.)
 # Trivy needs etc/debian_version (and etc/lsb-release for Ubuntu) in the stub
 # rootfs or it reports family=none.
-python3 - "$INVENTORY" > "$OUT/guests.tsv" <<'PY'
+python3 - "$INVENTORY" "$OUT/not-supported.jsonl" "$SCOPE" > "$OUT/guests.tsv" <<'PY'
 import json, sys
 inv = json.load(open(sys.argv[1]))
 # Parent-node IP lookup: guest rows may omit node_ip; fall back to the hosts[]
@@ -161,14 +161,47 @@ inv = json.load(open(sys.argv[1]))
 node_ips = {h.get("name"): h.get("ip") for h in inv.get("hosts", [])
             if isinstance(h, dict) and isinstance(h.get("name"), str)
             and isinstance(h.get("ip"), str)}
-for g in inv.get("guests", []):
-    os_name = g.get("os", "")
-    if g.get("type") == "VM" and "Home Assistant OS" in os_name:
-        continue  # appliance images without dpkg are not scannable this way
+
+def invalid(message):
+    print("Invalid inventory: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def field(value):
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
+not_supported = []
+guests = inv.get("guests") if sys.argv[3] != "images" else []
+if not isinstance(guests, list):
+    invalid("expected a list of guests")
+identifiers, locations = set(), set()
+for g in guests:
+    if not isinstance(g, dict) or not field(g.get("id")) or not field(g.get("node")):
+        invalid("each guest needs a node and an id")
+    ident = g["id"].replace(" ", "_")
+    number = str(g.get("vmid", ""))
+    if not number.isascii() or not number.isdecimal() or "/" in ident or ident in (".", ".."):
+        invalid("invalid guest id or number")
+    location = (g["node"], int(number))
+    if ident in identifiers or location in locations:
+        invalid("duplicate guest id or host and guest number")
+    identifiers.add(ident)
+    locations.add(location)
+    if "package_scan" in g:
+        policy = g["package_scan"]
+        if (not isinstance(policy, dict) or policy.get("status") != "not_supported"
+                or not field(policy.get("reason"))):
+            invalid("package_scan requires status not_supported and a nonblank reason")
+        not_supported.append({"id": ident, "reason": policy["reason"].strip()})
+        continue
     node_ip = g.get("node_ip") or node_ips.get(g.get("node"), "")
-    print("%s\t%s\t%s\t%s\t%s\t%s" % (g["node"], g["vmid"], g["id"].replace(" ","_"),
+    print("%s\t%s\t%s\t%s\t%s\t%s" % (g["node"], g["vmid"], ident,
                                    node_ip, (g.get("ips") or [{}])[0].get("ip",""),
                                    g.get("type","")))
+with open(sys.argv[2], "w") as stream:
+    for item in not_supported:
+        print(json.dumps(item), file=stream)
 PY
 
 # A package name and version must occur in the same control paragraph.
@@ -200,6 +233,7 @@ if [ "$SCOPE" != images ]; then
   fi
   : > "$RAW/p3-mixed-release.txt"
   : > "$RAW/p3-skipped-guests.txt"
+  : > "$RAW/p3-current-guests.txt"
   # POSIX dash gotchas: IFS=<tab> collapses EMPTY fields (tab is IFS whitespace),
   # which shifted gip/gtype one slot left for guests with no observed IP; and the
   # cron wrapper runs this with /bin/sh (dash), so no bash-only here-strings.
@@ -234,7 +268,8 @@ if [ "$SCOPE" != images ]; then
       # Not applicable when sshd absent, not musl-linked, or PAM is used.
       $SSH "root@$node_ip" "pct exec $vmid -- sh -c 'command -v sshd >/dev/null 2>&1 || { echo NO_SSHD; exit 0; }; ldd \$(command -v sshd) 2>/dev/null | grep -c musl; (sshd -T 2>/dev/null | grep -i usepam) || (grep -ri \"^UsePAM\" /etc/ssh/sshd_config 2>/dev/null) || echo USEPAM_UNKNOWN; exit 0'" > "$sshd_f" 2>>"$RAW/guest-collect.err" || true
     fi
-    if [ ! -s "$dpkg_f" ] && [ -n "$gip" ]; then
+    # A virtual machine has no earlier read in this run. Ignore any old file.
+    if [ -n "$gip" ] && { [ "$gtype" = "VM" ] || [ ! -s "$dpkg_f" ]; }; then
       # VM fallback: direct SSH
       if read_error=$(
       $SSH "root@$gip" "cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED (ssh) $gname"
@@ -298,7 +333,13 @@ PY
       [ -n "$v" ] || v=$(grep '^VERSION_ID=' "$stub/etc/os-release" | cut -d= -f2 | tr -d '"')
     fi
     [ -n "$v" ] && { echo "$v" > "$stub/etc/debian_version"; mkdir -p "$stub/usr/lib"; echo "$v" > "$stub/usr/lib/debian_version"; }
-    if ! trivy rootfs --quiet --scanners vuln --format json -o "$RAW/p3-guest-$gname.json" "$stub" 2>>"$RAW/guest-scan.err"; then
+    # A successful exit must also have produced a report in this run.
+    result=$(mktemp "$RAW/guest.XXXXXXXX")
+    if trivy rootfs --quiet --scanners vuln --format json -o "$result" "$stub" 2>>"$RAW/guest-scan.err" && [ -s "$result" ]; then
+      mv "$result" "$RAW/p3-guest-$gname.json"
+      printf '%s\n' "$gname" >> "$RAW/p3-current-guests.txt"
+    else
+      rm -f "$result"
       log "  SCAN FAILED $gname"
     fi
   done < "$OUT/guests.x01.tsv"
@@ -307,7 +348,7 @@ fi
 
 # ---------- 4. KEV + EPSS enrichment + summary --------------------------------
 if [ "$DRY" = 1 ]; then
-  log "dry-run complete; planned images: $(wc -l < "$OUT/images.tsv"), guests: $(wc -l < "$OUT/guests.tsv")"
+  log "dry-run complete; planned images: $(wc -l < "$OUT/images.tsv"), package lists requested: $(wc -l < "$OUT/guests.tsv"), not supported $(wc -l < "$OUT/not-supported.jsonl")"
   exit 0
 fi
 
@@ -341,12 +382,16 @@ if scope != "images":
     with open(sp) as skipped:
         skipped_guests = [line.strip() for line in skipped]
 missing = len(skipped_guests)
-package_status = "NOT_REQUESTED" if scope == "images" else ("INCOMPLETE" if missing else "OK")
-n_planned = 0
-gt_tsv = os.path.join(outdir, "guests.tsv")
-if scan_guests and os.path.exists(gt_tsv):
-    with open(gt_tsv) as fh:
-        n_planned = sum(1 for l in fh if l.strip())
+not_supported = []
+required, written = set(), set()
+if scan_guests:
+    with open(os.path.join(outdir, "not-supported.jsonl")) as fh:
+        not_supported = [json.loads(line) for line in fh]
+    with open(os.path.join(outdir, "guests.tsv")) as fh:
+        required = {line.split("\t")[2] for line in fh if line.strip()}
+    with open(os.path.join(raw, "p3-current-guests.txt")) as fh:
+        written = {line.strip() for line in fh}
+n_planned = len(required) + len(not_supported)
 mixed_guests = []
 mp = os.path.join(raw, "p3-mixed-release.txt")
 if scan_guests and os.path.exists(mp):
@@ -401,19 +446,28 @@ def no_server_package(results):
                 return False
     return True
 
-# A reused output directory can still hold a previous result for a skipped guest.
-skipped_reports = {f"p3-guest-{guest}.json" for guest in skipped_guests}
+# Select current guest results only. An older run may have used this directory.
+attempted = required.difference(skipped_guests, mixed_guests)
+guest_reports = {os.path.join(raw, f"p3-guest-{guest}.json"): guest
+                 for guest in attempted & written}
+scanned = set()
 image_excluded = {}
 assets, cve_assets, cve_rows = {}, collections.defaultdict(list), collections.defaultdict(list)
 kernel_cves = collections.defaultdict(lambda: {"severities": set(), "assets": set()})
 report_paths = sorted(glob.glob(os.path.join(raw,"p3-img-*.json")))
-if scan_guests:
-    report_paths.extend(sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))))
+report_paths.extend(sorted(guest_reports))
 for p in report_paths:
-    if os.path.basename(p) in skipped_reports:
+    try:
+        with open(p) as stream:
+            d = json.load(stream)
+    except (OSError, ValueError):
         continue
-    try: d = json.load(open(p))
-    except Exception: continue
+    if p in guest_reports:
+        results = d.get("Results") if isinstance(d, dict) else None
+        if (not isinstance(results, list) or not all(isinstance(row, dict) for row in results)
+                or not any(row.get("Class") == "os-pkgs" for row in results)):
+            continue
+        scanned.add(guest_reports[p])
     name = d.get("ArtifactName") or os.path.basename(p)
     if "/rootfs/" in name: name = name.split("/rootfs/")[-1]
     if os.path.basename(p).startswith("p3-img-"):
@@ -567,6 +621,15 @@ kev_catalog["matched"] = [
           "dateAdded": kev[c].get("dateAdded"), "dueDate": kev[c].get("dueDate"),
           "knownRansomwareCampaignUse": kev[c].get("knownRansomwareCampaignUse")},
          **kev_app[c]) for c in kev_matched]
+failed_scans = sorted(attempted - scanned)
+if not scan_guests:
+    package_status = "NOT_REQUESTED"
+elif missing:
+    package_status = "INCOMPLETE"
+elif failed_scans:
+    package_status = "FAILED"
+else:
+    package_status = "OK"
 json.dump({"date": time.strftime("%F"), "assets": assets,
            "kev_catalog": kev_catalog, "top_findings": top[:50],
            "host_kernels": host_kernels,
@@ -579,8 +642,12 @@ json.dump({"date": time.strftime("%F"), "assets": assets,
            "mixed_release_guests": mixed_guests,
            "scan_scope": scope,
            "guests_planned": n_planned,
+           "guests_scanned": len(scanned),
+           "guest_scan_failures": failed_scans,
            "guests_skipped": skipped_guests,
            "guests_missing_package_data": missing,
+           "guests_not_supported": len(not_supported),
+           "not_supported_guests": not_supported,
            "guest_package_status": package_status,
            "not_applicable": not_applicable,
            "kev_hit_count": kev_hit_count,
@@ -597,10 +664,15 @@ print("summary written:", out, "| assets:", len(assets),
       "| mixed-release guests:", mixed_guests,
       "| planned guests:", n_planned, "| skipped guests:", skipped_guests,
       "| not-applicable:", [n["cve"] for n in not_applicable])
+print(f"Guest packages ({package_status}): scanned {len(scanned)} | missing {missing} | not supported {len(not_supported)}"
+      f" | mixed release {len(mixed_guests)} | scan failures {len(failed_scans)}")
 # Keep the report, but do not signal a successful run to the caller or monitor.
 if missing:
     unit = "guest" if n_planned == 1 else "guests"
     print(f"INCOMPLETE: missing package data for {missing} of {n_planned} planned {unit}")
     sys.exit(3)
+if failed_scans:
+    print("FAILED: no usable scan result for one or more package lists")
+    sys.exit(4)
 PY
 log "done. outputs in $OUT"
