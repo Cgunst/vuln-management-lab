@@ -171,6 +171,21 @@ for g in inv.get("guests", []):
                                    g.get("type","")))
 PY
 
+# A package name and version must occur in the same control paragraph.
+# This checks for usable input, not the completeness of every package record.
+has_package_data() {
+  awk 'BEGIN { RS = ""; FS = "\n" }
+       {
+         name = version = 0
+         for (i = 1; i <= NF; i++) {
+           if ($i ~ /^Package:[[:blank:]]+[^[:space:]]/) name = 1
+           if ($i ~ /^Version:[[:blank:]]+[^[:space:]]/) version = 1
+         }
+         if (name && version) { valid = 1; exit }
+       }
+       END { exit !valid }' "$1"
+}
+
 if [ "$SCOPE" != images ]; then
   # Running kernel per hypervisor node (read-only): feeds the host-kernel section.
   : > "$OUT/node-kernels.tsv"
@@ -201,8 +216,19 @@ if [ "$SCOPE" != images ]; then
       printf '%s\n' "$gname" >> "$RAW/p3-skipped-guests.txt"
       continue
     fi
+    # Package bytes go to the file. The only stdout from each read below
+    # is its failure diagnostic. Never accept a stale file or a failed read
+    # that left a nonempty prefix behind.
+    package_read=no
     if [ "$gtype" = "LXC" ]; then
+      if read_error=$(
       $SSH "root@$node_ip" "pct exec $vmid -- cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED $gname"
+      ) && [ -z "$read_error" ]; then
+        package_read=yes
+      else
+        package_read=no
+        printf '%s\n' "$read_error" >&2
+      fi
       $SSH "root@$node_ip" "pct exec $vmid -- cat /etc/os-release" > "$osr_f" 2>>"$RAW/guest-collect.err" || true
       # Applicability probes for musl-no-PAM sshd CVEs: musl link count + UsePAM.
       # Not applicable when sshd absent, not musl-linked, or PAM is used.
@@ -210,11 +236,22 @@ if [ "$SCOPE" != images ]; then
     fi
     if [ ! -s "$dpkg_f" ] && [ -n "$gip" ]; then
       # VM fallback: direct SSH
+      if read_error=$(
       $SSH "root@$gip" "cat /var/lib/dpkg/status" > "$dpkg_f" 2>>"$RAW/guest-collect.err" || log "  collect FAILED (ssh) $gname"
+      ) && [ -z "$read_error" ]; then
+        package_read=yes
+      else
+        package_read=no
+        printf '%s\n' "$read_error" >&2
+      fi
       $SSH "root@$gip" "cat /etc/os-release" > "$osr_f" 2>>"$RAW/guest-collect.err" || true
       $SSH "root@$gip" "sh -c 'command -v sshd >/dev/null 2>&1 || { echo NO_SSHD; exit 0; }; ldd \$(command -v sshd) 2>/dev/null | grep -c musl; (sshd -T 2>/dev/null | grep -i usepam) || (grep -ri \"^UsePAM\" /etc/ssh/sshd_config 2>/dev/null) || echo USEPAM_UNKNOWN; exit 0'" > "$sshd_f" 2>>"$RAW/guest-collect.err" || true
     fi
-    [ -s "$dpkg_f" ] || { log "  skip scan (no dpkg data) $gname"; continue; }
+    if [ "$package_read" != yes ] || ! has_package_data "$dpkg_f"; then
+      log "  skip scan (no usable package data) $gname"
+      printf '%s\n' "$gname" >> "$RAW/p3-skipped-guests.txt"
+      continue
+    fi
     # Mixed-release detection (e.g. os-release=new release but packages=old
     # release): a scanner would compare old-release versions against new-release
     # advisories and inflate counts. Flag the guest and skip the OS count.
@@ -277,15 +314,16 @@ fi
 KEV_URL="${KEV_URL:-https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json}"
 curl -sL -o "$RAW/kev.json" "$KEV_URL" || log "KEV download failed (continuing without)"
 
-python3 - "$RAW" "$OUT/summary.json" "$OUT" <<'PY'
+python3 - "$RAW" "$OUT/summary.json" "$OUT" "$SCOPE" <<'PY'
 import json, glob, os, sys, urllib.request, urllib.parse, time, collections
-raw, out, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
+raw, out, outdir, scope = sys.argv[1:]
+scan_guests = scope != "images"
 sev = ["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"]
 SSHOLE = os.environ.get("SSHOLE_CVE", "CVE-2026-123158")  # musl-no-PAM sshd only
 EPSS_URL = os.environ.get("EPSS_URL", "https://api.first.org/data/v1/epss")
 # sshd applicability probes: line1 = musl link count, line2 = usepam state
 probes = {}
-for p in glob.glob(os.path.join(raw, "p3-sshd-*.txt")):
+for p in (glob.glob(os.path.join(raw, "p3-sshd-*.txt")) if scan_guests else ()):
     g = os.path.basename(p)[len("p3-sshd-"):-4]
     lines = [l.strip() for l in open(p, errors="replace") if l.strip()]
     probes[g] = lines
@@ -298,20 +336,24 @@ def sshole_na(guest):
     return musl0 or usepam_yes
 skipped_guests = []
 sp = os.path.join(raw, "p3-skipped-guests.txt")
-if os.path.exists(sp):
-    skipped_guests = [l.strip() for l in open(sp) if l.strip()]
+# The guest pass starts a fresh list. An image-only run must not inherit it.
+if scope != "images":
+    with open(sp) as skipped:
+        skipped_guests = [line.strip() for line in skipped]
+missing = len(skipped_guests)
+package_status = "NOT_REQUESTED" if scope == "images" else ("INCOMPLETE" if missing else "OK")
 n_planned = 0
 gt_tsv = os.path.join(outdir, "guests.tsv")
-if os.path.exists(gt_tsv):
+if scan_guests and os.path.exists(gt_tsv):
     with open(gt_tsv) as fh:
         n_planned = sum(1 for l in fh if l.strip())
 mixed_guests = []
 mp = os.path.join(raw, "p3-mixed-release.txt")
-if os.path.exists(mp):
+if scan_guests and os.path.exists(mp):
     mixed_guests = [l.split("\t")[0] for l in open(mp) if l.strip()]
 node_kernels = {}
 nk = os.path.join(outdir, "node-kernels.tsv")
-if os.path.exists(nk):
+if scan_guests and os.path.exists(nk):
     for l in open(nk):
         if "\t" in l:
             parts = l.rstrip("\n").split("\t")
@@ -320,7 +362,7 @@ if os.path.exists(nk):
             node_kernels[ip] = {"running": run, "installed": [i for i in inst if i]}
 node_names = {}
 gt = os.path.join(outdir, "guests.tsv")
-if os.path.exists(gt):
+if scan_guests and os.path.exists(gt):
     for l in open(gt):
         f = l.rstrip("\n").split("\t")
         if len(f) >= 4 and f[3]: node_names[f[3]] = f[0]
@@ -359,10 +401,17 @@ def no_server_package(results):
                 return False
     return True
 
+# A reused output directory can still hold a previous result for a skipped guest.
+skipped_reports = {f"p3-guest-{guest}.json" for guest in skipped_guests}
 image_excluded = {}
 assets, cve_assets, cve_rows = {}, collections.defaultdict(list), collections.defaultdict(list)
 kernel_cves = collections.defaultdict(lambda: {"severities": set(), "assets": set()})
-for p in sorted(glob.glob(os.path.join(raw,"p3-img-*.json"))) + sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))):
+report_paths = sorted(glob.glob(os.path.join(raw,"p3-img-*.json")))
+if scan_guests:
+    report_paths.extend(sorted(glob.glob(os.path.join(raw,"p3-guest-*.json"))))
+for p in report_paths:
+    if os.path.basename(p) in skipped_reports:
+        continue
     try: d = json.load(open(p))
     except Exception: continue
     name = d.get("ArtifactName") or os.path.basename(p)
@@ -528,8 +577,11 @@ json.dump({"date": time.strftime("%F"), "assets": assets,
                          "reported_on_guests": sorted(v["assets"])}
                         for c, v in sorted(kernel_cves.items())]},
            "mixed_release_guests": mixed_guests,
+           "scan_scope": scope,
            "guests_planned": n_planned,
            "guests_skipped": skipped_guests,
+           "guests_missing_package_data": missing,
+           "guest_package_status": package_status,
            "not_applicable": not_applicable,
            "kev_hit_count": kev_hit_count,
            "kev_not_applicable_count": kev_not_applicable_count,
@@ -545,5 +597,10 @@ print("summary written:", out, "| assets:", len(assets),
       "| mixed-release guests:", mixed_guests,
       "| planned guests:", n_planned, "| skipped guests:", skipped_guests,
       "| not-applicable:", [n["cve"] for n in not_applicable])
+# Keep the report, but do not signal a successful run to the caller or monitor.
+if missing:
+    unit = "guest" if n_planned == 1 else "guests"
+    print(f"INCOMPLETE: missing package data for {missing} of {n_planned} planned {unit}")
+    sys.exit(3)
 PY
 log "done. outputs in $OUT"
