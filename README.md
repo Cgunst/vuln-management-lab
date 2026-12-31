@@ -2,7 +2,11 @@
 
 The scanner produces a review queue for Linux guests and container images. The first decision is whether a finding applies to an asset. A high score alone does not justify a maintenance window.
 
-**Start with the [synthetic report](examples/sample-report.md).** It shows why two catalog matches can mean zero confirmed exposures and still leave work to do. The report illustrates the format, not the status of a live fleet. Scheduled execution and remediation outcomes are unverified here.
+**Start with the [synthetic report](examples/sample-report.md).** It shows why two catalog matches can mean zero confirmed exposures and still leave work to do. The report illustrates the format, not the status of a live fleet.
+
+## Two scheduled runs
+
+The scheduled scans on **December 19, 2026** and **December 26, 2026** both finished with `OK` even though package data was missing for some systems. The agent checked each result against its report. I check coverage separately because a completed job isn’t the same as full coverage.
 
 ## How to review a run
 
